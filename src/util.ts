@@ -65,6 +65,15 @@ export function truncateText(text: string, limit: number, ellipses: string = '..
 	return text.substring(0, limit) + ellipses;
 }
 
+export function arrayBufferToBase64(buffer: ArrayBuffer): string {
+	let binary = '';
+	const bytes = new Uint8Array(buffer);
+	for (let i = 0; i < bytes.byteLength; i++) {
+		binary += String.fromCharCode(bytes[i]);
+	}
+	return btoa(binary);
+}
+
 export function extractErrorMessage(error: unknown): string | undefined {
 	if (typeof error === 'object' && error !== null && 'message' in error && typeof error.message === 'string') {
 		return error.message;

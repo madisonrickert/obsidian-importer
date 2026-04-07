@@ -1,11 +1,12 @@
 import { OnenotePage, SectionGroup, User, PublicError, Notebook, OnenoteSection } from '@microsoft/microsoft-graph-types';
-import { DataWriteOptions, Notice, Setting, TFolder, htmlToMarkdown, ObsidianProtocolData, requestUrl, moment } from 'obsidian';
+import { DataWriteOptions, Notice, Setting, TFile, TFolder, htmlToMarkdown, normalizePath, ObsidianProtocolData, requestUrl, moment } from 'obsidian';
 import { genUid, extractErrorMessage, parseHTML } from '../util';
 import { FormatImporter } from '../format-importer';
 import { ATTACHMENT_EXTS, AUTH_REDIRECT_URI, ImportContext, ImporterData } from '../main';
 import { AccessTokenResponse } from './onenote/models';
 import { getSiblingsInSameCodeBlock, isFenceCodeBlock, isInlineCodeSpan, isBRElement, isParagraphWrappingOnlyCode } from './onenote/code';
 import { inkmlToSvg } from './onenote/inkml';
+import { extractPositionedBlocks, extractInkStrokes, needsExcalidraw, generateExcalidrawJson, serializeExcalidrawFile } from './onenote/excalidraw';
 import { MathMLToLaTeX } from 'mathml-to-latex';
 
 const LOCAL_STORAGE_KEY = 'onenote-importer-refresh-token';
@@ -64,6 +65,7 @@ export class OneNoteImporter extends FormatImporter {
 	// Settings
 	importPreviouslyImported: boolean = false;
 	importIncompatibleAttachments: boolean = false;
+	generateExcalidraw: boolean = true;
 	// UI
 	microsoftAccountSetting: Setting;
 	switchUserSetting: Setting;
@@ -90,6 +92,14 @@ export class OneNoteImporter extends FormatImporter {
 			.addToggle((toggle) => toggle
 				.setValue(false)
 				.onChange((value) => (this.importIncompatibleAttachments = value))
+			);
+
+		new Setting(this.modal.contentEl)
+			.setName('Generate Excalidraw files for 2D pages')
+			.setDesc('Pages with positioned content or ink drawings will also produce .excalidraw.md files preserving spatial layout.')
+			.addToggle((toggle) => toggle
+				.setValue(true)
+				.onChange((value) => (this.generateExcalidraw = value))
 			);
 
 		new Setting(this.modal.contentEl)
@@ -591,6 +601,7 @@ export class OneNoteImporter extends FormatImporter {
 	async processFile(progress: ImportContext, content: string, page: OnenotePage) {
 		try {
 			const splitContent = this.convertFormat(content);
+
 			const outputFolder = await this.getOutputFolder();
 			const outputPath = this.getEntityPathNoParent(page.id!, outputFolder!.name)!;
 
@@ -598,52 +609,80 @@ export class OneNoteImporter extends FormatImporter {
 			if (!await this.vault.adapter.exists(outputPath)) pageFolder = await this.vault.createFolder(outputPath);
 			else pageFolder = this.vault.getAbstractFileByPath(outputPath) as TFolder;
 
-			// Process InkML content if present and convert to SVG
-			let inkEmbedMarkdown = '';
-			try {
-				const svgContent = inkmlToSvg(splitContent.inkml);
-				if (svgContent) {
-					// Save the SVG as an attachment
-					const svgFilename = `${page.title} - Ink.svg`;
-					await this.vault.create(`${pageFolder.path}/${svgFilename}`, svgContent);
-
-					// Create markdown embed for the SVG
-					inkEmbedMarkdown = `\n\n![[${svgFilename}]]\n`;
-					progress.reportAttachmentSuccess(svgFilename);
-				}
-			}
-			catch (e) {
-				console.error('Failed to convert InkML to SVG in page:', page.title, e);
-			}
-
 			let taggedPage = this.convertTags(parseHTML(splitContent.html));
 			let html = await this.getAllAttachments(progress, taggedPage.replace(PARAGRAPH_REGEX, '<br />'));
-			this.combineCodeBlocksAsNecessary(html);
-			this.styledElementToHTML(html);
-			this.convertInternalLinks(html);
-			this.convertMathML(html); // Convert MathML to LaTeX before text escaping
-			this.removeExtraListItemParagraphs(html);
-			this.escapeTextNodes(html);
 
-			let mdContent = htmlToMarkdown(html).trim().replace(PARAGRAPH_REGEX, ' ');
+			// Excalidraw generation — must run before styledElementToHTML strips styles
+			let excalidrawGenerated = false;
+			if (this.generateExcalidraw) {
+				try {
+					const blocks = extractPositionedBlocks(html);
+					const strokes = extractInkStrokes(splitContent.inkml);
 
-			// OneNote seems to always place the "InkNode is not supported" comments at the top of the note.
-			// Additionally, the InkML combines all ink content into one block, so the best we can do is append
-			// it to the end of the note.
-			if (inkEmbedMarkdown) {
-				mdContent += inkEmbedMarkdown;
+					if (needsExcalidraw(blocks, strokes)) {
+						// Resolve image data for embedding
+						for (const block of blocks) {
+							if (block.type === 'image' && block.imageSrc) {
+								const file = this.app.vault.getAbstractFileByPath(block.imageSrc);
+								if (file instanceof TFile) {
+									block.imageData = await this.app.vault.readBinary(file);
+								}
+							}
+						}
+						const data = generateExcalidrawJson(blocks, strokes);
+						const excalidrawContent = serializeExcalidrawFile(data);
+						const excalidrawPath = normalizePath(`${pageFolder.path}/${page.title}.excalidraw.md`);
+						await this.vault.create(excalidrawPath, excalidrawContent);
+						excalidrawGenerated = true;
+						progress.reportAttachmentSuccess(`${page.title}.excalidraw.md`);
+					}
+				}
+				catch (e) {
+					console.error('Failed to generate Excalidraw for page:', page.title, e);
+				}
 			}
 
-			const fileRef = await this.saveAsMarkdownFile(pageFolder, page.title!, mdContent);
+			if (!excalidrawGenerated) {
+				// Process InkML content if present and convert to SVG
+				let inkEmbedMarkdown = '';
+				try {
+					const svgContent = inkmlToSvg(splitContent.inkml);
+					if (svgContent) {
+						const svgFilename = `${page.title} - Ink.svg`;
+						await this.vault.create(`${pageFolder.path}/${svgFilename}`, svgContent);
+						inkEmbedMarkdown = `\n\n![[${svgFilename}]]\n`;
+						progress.reportAttachmentSuccess(svgFilename);
+					}
+				}
+				catch (e) {
+					console.error('Failed to convert InkML to SVG in page:', page.title, e);
+				}
 
-			// Add the last modified and creation time metadata
-			const lastModified = page?.lastModifiedDateTime ? Date.parse(page.lastModifiedDateTime) : null;
-			const created = page?.createdDateTime ? Date.parse(page.createdDateTime) : null;
-			const writeOptions: DataWriteOptions = {
-				ctime: created ?? lastModified ?? Date.now(),
-				mtime: lastModified ?? created ?? Date.now(),
-			};
-			await this.vault.append(fileRef, '', writeOptions);
+				// Standard markdown pipeline
+				this.combineCodeBlocksAsNecessary(html);
+				this.styledElementToHTML(html);
+				this.convertInternalLinks(html);
+				this.convertMathML(html); // Convert MathML to LaTeX before text escaping
+				this.removeExtraListItemParagraphs(html);
+				this.escapeTextNodes(html);
+
+				let mdContent = htmlToMarkdown(html).trim().replace(PARAGRAPH_REGEX, ' ');
+
+				if (inkEmbedMarkdown) {
+					mdContent += inkEmbedMarkdown;
+				}
+
+				const fileRef = await this.saveAsMarkdownFile(pageFolder, page.title!, mdContent);
+
+				// Add the last modified and creation time metadata
+				const lastModified = page?.lastModifiedDateTime ? Date.parse(page.lastModifiedDateTime) : null;
+				const created = page?.createdDateTime ? Date.parse(page.createdDateTime) : null;
+				const writeOptions: DataWriteOptions = {
+					ctime: created ?? lastModified ?? Date.now(),
+					mtime: lastModified ?? created ?? Date.now(),
+				};
+				await this.vault.append(fileRef, '', writeOptions);
+			}
 			progress.reportNoteSuccess(page.title!);
 		}
 		catch (e) {

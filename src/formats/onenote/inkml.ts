@@ -7,14 +7,14 @@ const INKML_NAMESPACE = 'http://www.w3.org/2003/InkML';
 /** Padding around the SVG content. */
 const PADDING = 10;
 
-interface BrushProperties {
+export interface BrushProperties {
 	color: string;
 	width: number;
 	height: number;
 	transparency: number;
 }
 
-interface TraceWithBrush {
+export interface TraceWithBrush {
 	id: string;
 	coords: number[][];
 	brush: BrushProperties;
@@ -116,7 +116,7 @@ function parseBrushes(doc: Document): Map<string, BrushProperties> {
  * @param inkmlContent - The raw InkML XML content as a string
  * @returns Array of traces with their brush properties
  */
-function getTracesWithBrushes(inkmlContent: string): TraceWithBrush[] {
+export function getTracesWithBrushes(inkmlContent: string): TraceWithBrush[] {
 	const cleanedContent = cleanInkmlContent(inkmlContent);
 	const parser = new DOMParser();
 	const doc = parser.parseFromString(cleanedContent, 'text/xml');
