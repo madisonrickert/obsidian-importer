@@ -2,7 +2,7 @@ import { OnenotePage, SectionGroup, User, PublicError, Notebook, OnenoteSection 
 import { DataWriteOptions, Notice, Setting, TFolder, htmlToMarkdown, ObsidianProtocolData, requestUrl, moment } from 'obsidian';
 import { genUid, extractErrorMessage, parseHTML } from '../util';
 import { FormatImporter } from '../format-importer';
-import { ATTACHMENT_EXTS, AUTH_REDIRECT_URI, ImportContext } from '../main';
+import { ATTACHMENT_EXTS, AUTH_REDIRECT_URI, ImportContext, ImporterData } from '../main';
 import { AccessTokenResponse } from './onenote/models';
 import { getSiblingsInSameCodeBlock, isFenceCodeBlock, isInlineCodeSpan, isBRElement, isParagraphWrappingOnlyCode } from './onenote/code';
 import { inkmlToSvg } from './onenote/inkml';
@@ -274,6 +274,24 @@ export class OneNoteImporter extends FormatImporter {
 		// Emptying, as the user may have leftover selections from previous sign-in attempt
 		this.selectedIds = [];
 
+		// Try loading cached notebook structure first
+		const data = await this.modal.plugin.loadData();
+		const cachedNotebooks = data.importers?.onenote?.cachedNotebooks;
+		if (cachedNotebooks && cachedNotebooks.length > 0) {
+			this.notebooks = cachedNotebooks;
+			this.loadingArea.hide();
+			this.renderNotebookPicker(true);
+			return;
+		}
+
+		await this.fetchAndRenderNotebooks(data);
+	}
+
+	async fetchAndRenderNotebooks(data?: ImporterData) {
+		this.loadingArea.setText('Fetching notebooks...');
+		this.loadingArea.show();
+		this.contentArea.hide();
+
 		const baseUrl = 'https://graph.microsoft.com/v1.0/me/onenote/notebooks';
 
 		// Fetch the sections & section groups directly under the notebook
@@ -286,33 +304,24 @@ export class OneNoteImporter extends FormatImporter {
 		try {
 			this.notebooks = (await this.fetchResource<Notebook>(sectionsUrl, 'json-wrapped')).value;
 
-			// Make sure the element is empty, in case the user signs in twice
-			this.contentArea.empty();
-			this.contentArea.createEl('h4', {
-				text: 'Choose data to import',
-			});
-
+			// Fetch nested section groups in parallel per notebook
+			let fetchedCount = 0;
 			for (const notebook of this.notebooks) {
-				// Check if there are any nested section groups, if so, fetch them
 				if (notebook.sectionGroups?.length !== 0) {
-					for (const sectionGroup of notebook.sectionGroups!) {
-						await this.fetchNestedSectionGroups(sectionGroup);
-					}
+					const promises = notebook.sectionGroups!.map(sg => this.fetchNestedSectionGroups(sg));
+					await Promise.all(promises);
 				}
-
-				let notebookDiv = this.contentArea.createDiv();
-
-				new Setting(notebookDiv)
-					.setName(notebook.displayName!)
-					.setDesc(`Last edited on: ${(moment.utc(notebook.lastModifiedDateTime)).format('Do MMMM YYYY')}. Contains ${notebook.sections?.length} sections.`)
-					.addButton((button) => button
-						.setCta()
-						.setButtonText('Select all')
-						.onClick(() => {
-							notebookDiv.querySelectorAll<HTMLInputElement>('input[type="checkbox"]:not(:checked)').forEach((el) => el.click());
-						}));
-				this.renderHierarchy(notebook, notebookDiv);
+				fetchedCount++;
+				this.loadingArea.setText(`Loading notebooks... (${fetchedCount}/${this.notebooks.length})`);
 			}
+
+			// Cache the notebook structure for next time
+			if (!data) data = await this.modal.plugin.loadData();
+			if (!data.importers.onenote) data.importers.onenote = { previouslyImportedIDs: [] };
+			data.importers.onenote.cachedNotebooks = this.notebooks;
+			await this.modal.plugin.saveData(data);
+
+			this.renderNotebookPicker(false);
 		}
 		catch (e) {
 			console.error('An error occurred while fetching your OneNote data: ', e);
@@ -320,6 +329,48 @@ export class OneNoteImporter extends FormatImporter {
 		}
 
 		this.loadingArea.hide();
+	}
+
+	renderNotebookPicker(showRefreshButton: boolean) {
+		// Make sure the element is empty, in case the user signs in twice
+		this.contentArea.empty();
+
+		if (showRefreshButton) {
+			new Setting(this.contentArea)
+				.setName('Notebook list loaded from cache')
+				.setDesc('Refresh to reload the notebook list from Microsoft servers.')
+				.addButton((button) => button
+					.setButtonText('Refresh')
+					.onClick(async () => {
+						const data = await this.modal.plugin.loadData();
+						if (data.importers?.onenote) {
+							delete data.importers.onenote.cachedNotebooks;
+							await this.modal.plugin.saveData(data);
+						}
+						await this.fetchAndRenderNotebooks(data);
+					})
+				);
+		}
+
+		this.contentArea.createEl('h4', {
+			text: 'Choose data to import',
+		});
+
+		for (const notebook of this.notebooks) {
+			let notebookDiv = this.contentArea.createDiv();
+
+			new Setting(notebookDiv)
+				.setName(notebook.displayName!)
+				.setDesc(`Last edited on: ${(moment.utc(notebook.lastModifiedDateTime)).format('Do MMMM YYYY')}. Contains ${notebook.sections?.length} sections.`)
+				.addButton((button) => button
+					.setCta()
+					.setButtonText('Select all')
+					.onClick(() => {
+						notebookDiv.querySelectorAll<HTMLInputElement>('input[type="checkbox"]:not(:checked)').forEach((el) => el.click());
+					}));
+			this.renderHierarchy(notebook, notebookDiv);
+		}
+
 		this.contentArea.show();
 	}
 
@@ -328,9 +379,7 @@ export class OneNoteImporter extends FormatImporter {
 		parentGroup.sectionGroups = (await this.fetchResource<SectionGroup>(parentGroup.sectionGroupsUrl + '?$expand=sectionGroups($expand=sections),sections', 'json-wrapped')).value;
 
 		if (parentGroup.sectionGroups) {
-			for (let i = 0; i < parentGroup.sectionGroups.length; i++) {
-				await this.fetchNestedSectionGroups(parentGroup.sectionGroups[i]);
-			}
+			await Promise.all(parentGroup.sectionGroups.map(sg => this.fetchNestedSectionGroups(sg)));
 		}
 	}
 

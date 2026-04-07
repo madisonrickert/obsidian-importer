@@ -1,3 +1,4 @@
+import { Notebook } from '@microsoft/microsoft-graph-types';
 import { App, Modal, Notice, Plugin, Setting } from 'obsidian';
 import { FormatImporter } from './format-importer';
 import { AppleNotesImporter } from './formats/apple-notes';
@@ -227,6 +228,7 @@ export interface ImporterData {
 	importers: {
 		onenote?: {
 			previouslyImportedIDs: string[];
+			cachedNotebooks?: Notebook[];
 		};
 	};
 }
